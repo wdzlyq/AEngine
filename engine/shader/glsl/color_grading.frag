@@ -10,60 +10,51 @@ layout(set = 0, binding = 1) uniform sampler2D color_grading_lut_texture_sampler
 
 layout(location = 0) out highp vec4 out_color;
 
-// Sample one texel from the LUT atlas using the exact pixel-centre UV.
-// We always pass pixel-centre coordinates, so no bilinear bleeding.
-highp vec4 sampleLUT(highp float tile_index, highp float r, highp float g)
+// 4x4 Bayer ordered-dither matrix, values in [0,15]
+// Each entry gives the threshold for one screen-space position.
+highp float bayer4x4(highp ivec2 p)
 {
-    highp ivec2 lut_size = textureSize(color_grading_lut_texture_sampler, 0);
-    highp float W        = float(lut_size.x); // 256
-    highp float H        = float(lut_size.y); // 16  = N
-
-    // Pixel-centre of the texel at (r_idx, g_idx) inside the tile
-    highp float u = (tile_index * H + r * (H - 1.0) + 0.5) / W;
-    highp float v = (              g * (H - 1.0) + 0.5) / H;
-
-    return texture(color_grading_lut_texture_sampler, vec2(u, v));
+    const int bayer[16] = int[16](
+         0,  8,  2, 10,
+        12,  4, 14,  6,
+         3, 11,  1,  9,
+        15,  7, 13,  5
+    );
+    return float(bayer[(p.y & 3) * 4 + (p.x & 3)]) / 16.0; // [0, 1)
 }
 
 void main()
 {
-    highp ivec2 lut_size = textureSize(color_grading_lut_texture_sampler, 0);
-    highp float N        = float(lut_size.y); // 16
+    highp ivec2 lut_tex_size = textureSize(color_grading_lut_texture_sampler, 0);
+    highp float _COLORS      = float(lut_tex_size.y); // 16
 
-    highp vec4  color = subpassLoad(in_color).rgba;
-    highp float r     = clamp(color.r, 0.0, 1.0);
-    highp float g     = clamp(color.g, 0.0, 1.0);
-    highp float b     = clamp(color.b, 0.0, 1.0);
+    highp vec4 color = subpassLoad(in_color).rgba;
 
-    // B selects between two adjacent tiles
-    highp float b_scaled = b * (N - 1.0);
-    highp float b0       = floor(b_scaled);
-    highp float b1       = min(b0 + 1.0, N - 1.0);
-    highp float b_frac   = b_scaled - b0;
+    // Dithering: add ±0.5 LUT-cell noise before quantization so
+    // pixels near a cell boundary are randomly rounded up or down.
+    // The noise is a Bayer pattern (spatially ordered, zero net shift)
+    // so it averages out over 4x4 blocks with no colour drift.
+    highp float cell   = 1.0 / (_COLORS - 1.0);           // one LUT cell width
+    highp float dither = (bayer4x4(ivec2(gl_FragCoord.xy)) - 0.5) * cell;
+    highp vec3  c      = clamp(color.rgb + dither, 0.0, 1.0);
 
-    // R and G are interpolated manually inside each tile
-    highp float r_lo = floor(r * (N - 1.0)) / (N - 1.0);
-    highp float r_hi = min(r_lo + 1.0 / (N - 1.0), 1.0);
-    highp float r_f  = r * (N - 1.0) - floor(r * (N - 1.0));
+    // Standard 3D LUT lookup on the dithered colour.
+    // LUT layout: N tiles wide, each tile N×N; B selects the tile,
+    // R indexes within a tile horizontally, G indexes vertically.
+    highp float b_scaled = c.b * (_COLORS - 1.0);
+    highp float b_floor  = floor(b_scaled);
+    highp float b_frac   = b_scaled - b_floor;
 
-    highp float g_lo = floor(g * (N - 1.0)) / (N - 1.0);
-    highp float g_hi = min(g_lo + 1.0 / (N - 1.0), 1.0);
-    highp float g_f  = g * (N - 1.0) - floor(g * (N - 1.0));
+    highp float tile_width = 1.0 / _COLORS;
+    highp float r_uv = (c.r * (_COLORS - 1.0) + 0.5) / (_COLORS * _COLORS);
+    highp float g_uv = (c.g * (_COLORS - 1.0) + 0.5) / _COLORS;
 
-    // 8-sample trilinear fetch (2 tiles × 2×2 corners)
-    highp vec4 c000 = sampleLUT(b0, r_lo, g_lo);
-    highp vec4 c100 = sampleLUT(b0, r_hi, g_lo);
-    highp vec4 c010 = sampleLUT(b0, r_lo, g_hi);
-    highp vec4 c110 = sampleLUT(b0, r_hi, g_hi);
-    highp vec4 c001 = sampleLUT(b1, r_lo, g_lo);
-    highp vec4 c101 = sampleLUT(b1, r_hi, g_lo);
-    highp vec4 c011 = sampleLUT(b1, r_lo, g_hi);
-    highp vec4 c111 = sampleLUT(b1, r_hi, g_hi);
+    highp vec2 uv0 = vec2(b_floor       * tile_width + r_uv, g_uv);
+    highp vec2 uv1 = vec2((b_floor + 1.0) * tile_width + r_uv, g_uv);
 
-    highp vec4 result = mix(
-        mix(mix(c000, c100, r_f), mix(c010, c110, r_f), g_f),
-        mix(mix(c001, c101, r_f), mix(c011, c111, r_f), g_f),
-        b_frac);
+    highp vec4 lut_color = mix(texture(color_grading_lut_texture_sampler, uv0),
+                               texture(color_grading_lut_texture_sampler, uv1),
+                               b_frac);
 
-    out_color = result;
+    out_color = lut_color;
 }

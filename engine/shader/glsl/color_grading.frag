@@ -13,11 +13,31 @@ layout(location = 0) out highp vec4 out_color;
 void main()
 {
     highp ivec2 lut_tex_size = textureSize(color_grading_lut_texture_sampler, 0);
-    highp float _COLORS      = float(lut_tex_size.y);
+    highp float _COLORS      = float(lut_tex_size.y); // N = 16
 
     highp vec4 color = subpassLoad(in_color).rgba;
 
-    // texture(color_grading_lut_texture_sampler, uv)
+    // Clamp to [0,1]: tone-mapped highlights can slightly exceed 1.0 and
+    // push r_uv / g_uv past the tile boundary into the adjacent tile.
+    color.rgb = clamp(color.rgb, 0.0, 1.0);
 
-    out_color = color;
+    // B axis: manually lerp between the two adjacent tiles (simulate the
+    // sampler along the third axis, as required by the assignment).
+    highp float b_scaled = color.b * (_COLORS - 1.0);
+    highp float b_floor  = floor(b_scaled);
+    highp float b_frac   = b_scaled - b_floor;
+
+    highp float tile_width = 1.0 / _COLORS;
+
+    // R and G UVs with half-texel offset so the Linear sampler hits texel
+    // centres and does not bleed across tile boundaries at r/g == 1.0.
+    highp float r_uv = (color.r * (_COLORS - 1.0) + 0.5) / (_COLORS * _COLORS);
+    highp float g_uv = (color.g * (_COLORS - 1.0) + 0.5) / _COLORS;
+
+    highp vec2 uv0 = vec2(b_floor       * tile_width + r_uv, g_uv);
+    highp vec2 uv1 = vec2((b_floor + 1.0) * tile_width + r_uv, g_uv);
+
+    out_color = mix(texture(color_grading_lut_texture_sampler, uv0),
+                   texture(color_grading_lut_texture_sampler, uv1),
+                   b_frac);
 }

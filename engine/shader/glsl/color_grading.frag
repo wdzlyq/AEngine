@@ -37,7 +37,11 @@ void main()
     highp vec2 uv0 = vec2(b_floor       * tile_width + r_uv, g_uv);
     highp vec2 uv1 = vec2((b_floor + 1.0) * tile_width + r_uv, g_uv);
 
-    out_color = mix(texture(color_grading_lut_texture_sampler, uv0),
-                   texture(color_grading_lut_texture_sampler, uv1),
+    // Force mipmap level 0: adjacent pixels can have a UV delta of 1/N at tile
+    // boundaries, which makes the driver pick a high mipmap level and return a
+    // blurry average colour — the visible blue-purple seam lines. textureLod
+    // bypasses the automatic mip selection entirely.
+    out_color = mix(textureLod(color_grading_lut_texture_sampler, uv0, 0.0),
+                   textureLod(color_grading_lut_texture_sampler, uv1, 0.0),
                    b_frac);
 }
